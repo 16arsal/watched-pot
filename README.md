@@ -55,33 +55,45 @@ A day runs from 5 AM to 5 AM, as in Midnight Oil, so a late night counts toward 
 - **What it writes:** one file, `~/Library/Application Support/Watched Pot/history.json`, with the seconds in each bucket for each day, plus `agents`, the seconds any agent was running. Delete it to start over.
 - **No permission prompts:** it doesn't need Accessibility, Input Monitoring or Screen Recording.
 
-## Build
+## Install
+
+### Download
+
+1. Download **Watched-Pot.zip** from the [latest release](https://github.com/16arsal/watched-pot/releases/latest) and unzip it.
+2. Move **Watched Pot.app** to your Applications folder.
+3. Open it. macOS will say it can't verify the developer, because Apple hasn't notarized the app yet. Click **Done**.
+4. Go to **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Watched Pot. Confirm with your password.
+
+You only do this once. On macOS 14 or earlier you can instead right-click the app, choose **Open**, then **Open** again.
+
+The pot appears in your menu bar. Click it and turn on **Open at Login** to keep it running. History builds up from the first launch, and restarting the app or the Mac doesn't reset it.
+
+### Build it yourself
 
 Needs macOS 13 or later and the Xcode command line tools (`xcode-select --install`).
 
 ```bash
+git clone https://github.com/16arsal/watched-pot.git
+cd watched-pot
 ./build.sh
 open "Watched Pot.app"
 ```
 
+Move `Watched Pot.app` to your Applications folder before you turn on Open at Login. An app you build yourself opens without the security warning.
+
+## Check what it sees
+
 To see what it sees right now and why, run:
 
 ```bash
-"Watched Pot.app/Contents/MacOS/WatchedPot" --now
+"/Applications/Watched Pot.app/Contents/MacOS/WatchedPot" --now
 ```
 
 To print every sample as it's taken, quit the app and run it from Terminal instead:
 
 ```bash
-"Watched Pot.app/Contents/MacOS/WatchedPot" --trace
+"/Applications/Watched Pot.app/Contents/MacOS/WatchedPot" --trace
 ```
-
-## Leave it running
-
-1. Move **Watched Pot.app** to your Applications folder and open it.
-2. Click the pot and turn on **Open at Login**.
-
-History builds up from the first launch. Restarting the app or the Mac doesn't reset it.
 
 ## Known limits
 
