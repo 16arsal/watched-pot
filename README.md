@@ -1,0 +1,97 @@
+# Watched Pot
+
+A watched pot never boils. A tiny macOS menu bar app that measures how much of your day you spend watching an AI coding agent run.
+
+It watches two things: whether Claude Code or Codex is in the middle of a turn, and whether you're using the keyboard or mouse. It puts every moment of your day into one of four buckets and shows today's watching time next to a pot in the menu bar. The pot steams while an agent is running.
+
+It's a sibling of [Midnight Oil](https://github.com/16arsal/midnight-oil): one Swift file, no dependencies, nothing leaves your Mac.
+
+## How it decides
+
+Agents *run*, you *work*. Every 15 seconds Watched Pot takes one sample and puts it in exactly one bucket:
+
+| Bucket | Rule |
+|---|---|
+| **Watching the agent** | An agent is running, and you're either idle (no keyboard or mouse input for a minute) or in the app the agent runs in. |
+| **Working alongside** | An agent is running, and you've used the keyboard or mouse in the last minute in another app. |
+| **Working solo** | You're at your Mac and no agent is running. |
+| **Away** | Your screen is locked or asleep, or you haven't touched the keyboard or mouse for 5 minutes. A quiet stretch that reaches 5 minutes counts as Away from your last input, not just from minute 5. |
+
+In one line: **watching is time when an agent was running and you weren't doing anything else.**
+
+The whole rule is the `classify` function at the top of [main.swift](main.swift).
+
+### When is an agent running?
+
+An agent is running from the moment you send a prompt until it finishes its reply. That span is one turn. Watched Pot reads the session logs that both agents already write:
+
+- **Claude Code** (the CLI and the Claude desktop app) writes to `~/.claude/projects/**/*.jsonl`. A turn is in progress when the last entry is your prompt, a tool result, or a reply that stopped to call a tool. A finished reply, the stop summary or an interrupt ends the turn. Subagents count toward the session that started them.
+- **Codex** (the CLI and the app) writes to `~/.codex/sessions/**/*.jsonl`. It marks every turn with `task_started` and `task_complete`.
+
+If a turn's log goes quiet for 5 minutes, it stops counting until the agent writes again. A turn that quiet is usually waiting for you to approve something, or the agent quit halfway through.
+
+Why not just "the log was written in the last few seconds"? Agents often go quiet for a minute or more inside a turn while a build runs or the model thinks, so that rule would miss real work. It would also count old sessions as running whenever an app touches their logs, which happens when you rename or reopen a chat.
+
+### "The app the agent runs in"
+
+Watched Pot finds the running `claude` and `codex` processes and the app each one lives in: Claude, ChatGPT/Codex, or the terminal you started it from. When that app is in front, you're watching it. Watched Pot only checks which app is in front. It doesn't read window titles or screen contents, so macOS doesn't ask for any permissions.
+
+## The menu
+
+- **Menu bar:** a pot and today's watching time. The pot steams while an agent is running.
+- **Click it** to see:
+  - what's happening right now, for example "Claude Code is running · you're watching"
+  - today's watching time, how long agents ran, and how long you were at your Mac
+  - today's time in each bucket, with its share of your time at the Mac
+  - **the pot:** the last 7 days added up. It's filled from the bottom with working solo, then working alongside, then watching on top. Until you've used the app for a week, it says "Since Wed" (or whichever day you installed it) instead of "Last 7 days", so days before you installed it never count as zero.
+  - Open at Login and Quit.
+
+A day runs from 5 AM to 5 AM, as in Midnight Oil, so a late night counts toward the day it started.
+
+## Privacy
+
+- **Nothing leaves your Mac.** The app has no network code at all, and no accounts, analytics or tracking.
+- **What it reads:** how many seconds since your last keyboard or mouse input (a number only, never your keystrokes), the name of the front app, the process list, and the end of each recently written agent session log, which it scans to find where turns start and end. It keeps nothing from those logs.
+- **What it writes:** one file, `~/Library/Application Support/Watched Pot/history.json`, with the seconds in each bucket for each day, plus `agents`, the seconds any agent was running. Delete it to start over.
+- **No permission prompts:** it doesn't need Accessibility, Input Monitoring or Screen Recording.
+
+## Build
+
+Needs macOS 13 or later and the Xcode command line tools (`xcode-select --install`).
+
+```bash
+./build.sh
+open "Watched Pot.app"
+```
+
+To see what it sees right now and why, run:
+
+```bash
+"Watched Pot.app/Contents/MacOS/WatchedPot" --now
+```
+
+To print every sample as it's taken, quit the app and run it from Terminal instead:
+
+```bash
+"Watched Pot.app/Contents/MacOS/WatchedPot" --trace
+```
+
+## Leave it running
+
+1. Move **Watched Pot.app** to your Applications folder and open it.
+2. Click the pot and turn on **Open at Login**.
+
+History builds up from the first launch. Restarting the app or the Mac doesn't reset it.
+
+## Known limits
+
+- **Idle doesn't mean absent.** Staring at a progress bar and staring out the window look the same to it. That's why five quiet minutes count as Away.
+- **Permission prompts:** while an agent waits for you to approve something, its log is quiet, so up to 5 minutes of that wait can still count as the agent running.
+- **Very long tool calls:** a single command that runs longer than 5 minutes without the agent writing anything stops counting after 5 minutes. When unsure, Watched Pot undercounts.
+- **Same app, different session:** typing a prompt into another session in the agent's app counts as watching.
+- **Claude Code installed with npm** runs as `node`, so its terminal isn't recognized as the agent's app. Its turns still count.
+- It only knows about Claude Code and Codex.
+
+## License
+
+[MIT](LICENSE).

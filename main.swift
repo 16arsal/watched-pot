@@ -1,0 +1,671 @@
+// Watched Pot: a watched pot never boils. How much of your day goes to watching an AI coding agent run?
+// Every 15 seconds it asks two questions: is a Claude Code or Codex turn in progress
+// (read from their own session logs), and are you using the keyboard or mouse?
+// Each sample lands in one bucket: Watching the agent, Working alongside, Working solo or Away.
+// Agents run, you work. Nothing leaves your Mac: no network, no accounts, no tracking.
+
+import AppKit
+import ServiceManagement
+
+let appName = "Watched Pot"
+
+// MARK: - The rule (README.md quotes these numbers)
+
+enum Rule {
+    static let tick: Double = 15            // seconds between samples
+    static let active: Double = 60          // keyboard or mouse in the last minute: you're doing something
+    static let awayAfter: Double = 5 * 60   // no input for 5 minutes: away, counted from your last input
+    static let quietTurn: Double = 5 * 60   // a turn whose log goes quiet for 5 minutes stops counting
+    static let dayStartHour = 5             // a day runs 5 AM to 5 AM, so a late night counts toward the day it started
+}
+
+enum Bucket: String, CaseIterable {
+    case watching, alongside, solo, away
+    var title: String {
+        switch self {
+        case .watching: return "Watching the agent"
+        case .alongside: return "Working alongside"
+        case .solo: return "Working solo"
+        case .away: return "Away"
+        }
+    }
+    var color: NSColor {
+        switch self {
+        case .watching: return .systemOrange
+        case .alongside: return .systemBlue
+        case .solo: return .systemGreen
+        case .away: return .tertiaryLabelColor
+        }
+    }
+}
+
+/// Every sample goes to exactly one bucket.
+func classify(locked: Bool, idle: Double, agentRunning: Bool, inAgentApp: Bool) -> Bucket {
+    if locked || idle >= Rule.awayAfter { return .away }
+    if !agentRunning { return .solo }
+    if idle < Rule.active && !inAgentApp { return .alongside }
+    return .watching   // an agent is running and you're idle, or you're in the app it runs in
+}
+
+// MARK: - Is an agent running? Read the session logs Claude Code and Codex already write.
+
+final class AgentLogs {
+    private var seen: [String: (mtime: Date, inTurn: Bool)] = [:]
+    private let home = FileManager.default.homeDirectoryForCurrentUser
+
+    /// Session logs with a turn in progress right now.
+    func running(at now: Date) -> [(agent: String, log: String)] {
+        var out: [(String, String)] = []
+        for (agent, root, claude) in [("Claude Code", ".claude/projects", true), ("Codex", ".codex/sessions", false)] {
+            for log in recentLogs(home.appendingPathComponent(root), claude: claude, now: now).sorted()
+            where inTurn(log, claude: claude) { out.append((agent, log)) }
+        }
+        return out
+    }
+
+    /// Logs written in the last 5 minutes. Claude Code keeps a session's subagents in <session>/subagents/,
+    /// so their writes keep the parent session's turn alive.
+    private func recentLogs(_ root: URL, claude: Bool, now: Date) -> Set<String> {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isDirectoryKey]
+        guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+        else { return [] }
+        var logs = Set<String>()
+        for case let url as URL in files {
+            if url.lastPathComponent == "tool-results" { files.skipDescendants(); continue }
+            guard url.pathExtension == "jsonl",
+                  let m = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate,
+                  now.timeIntervalSince(m) < Rule.quietTurn else { continue }
+            var log = url.path
+            if claude, let r = log.range(of: "/subagents/") { log = log[..<r.lowerBound] + ".jsonl" }
+            logs.insert(log)
+        }
+        return logs
+    }
+
+    /// Looks back from the end of the log for the last line that starts or ends a turn.
+    private func inTurn(_ path: String, claude: Bool) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        guard let m = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
+        if let s = seen[path], s.mtime == m { return s.inTurn }
+        let lines = tail(url)
+        // No marker in the last 256 KB: a turn is busy writing large tool output.
+        var result = !lines.isEmpty
+        for line in lines.reversed() {
+            if let r = claude ? AgentLogs.claudeMarker(line) : AgentLogs.codexMarker(line) { result = r; break }
+        }
+        seen[path] = (m, result)
+        return result
+    }
+
+    private func tail(_ url: URL, bytes: UInt64 = 256 * 1024) -> [Substring] {
+        guard let h = try? FileHandle(forReadingFrom: url) else { return [] }
+        defer { try? h.close() }
+        guard let end = try? h.seekToEnd() else { return [] }
+        let start = end > bytes ? end - bytes : 0
+        try? h.seek(toOffset: start)
+        var lines = String(decoding: (try? h.readToEnd()) ?? Data(), as: UTF8.self).split(separator: "\n")
+        if start > 0, !lines.isEmpty { lines.removeFirst() }   // cut mid-line
+        return lines
+    }
+
+    /// Claude Code: your prompt or a tool result means the model is busy, and a reply that stops for a
+    /// tool call means a tool is running. A finished reply, the stop hook summary or an interrupt ends the turn.
+    static func claudeMarker(_ line: Substring) -> Bool? {
+        guard line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") || line.contains("\"type\":\"system\""),
+              let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+              o["isSidechain"] as? Bool != true, o["isMeta"] as? Bool != true else { return nil }
+        let message = o["message"] as? [String: Any]
+        switch o["type"] as? String {
+        case "assistant":
+            guard let stop = message?["stop_reason"] as? String else { return true }   // still streaming
+            return stop == "tool_use"
+        case "user":
+            let content = message?["content"]
+            let texts = (content as? String).map { [$0] } ?? (content as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
+            let notATurn = ["[Request interrupted", "<local-command", "<command-name>", "<command-message>"]
+            return !texts.contains { t in notATurn.contains { t.hasPrefix($0) } }
+        case "system":
+            return o["subtype"] as? String == "stop_hook_summary" ? false : nil
+        default:
+            return nil
+        }
+    }
+
+    /// Codex marks every turn with task_started and task_complete (or turn_aborted).
+    static func codexMarker(_ line: Substring) -> Bool? {
+        guard line.contains("\"event_msg\""),
+              let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+              o["type"] as? String == "event_msg", let kind = (o["payload"] as? [String: Any])?["type"] as? String else { return nil }
+        switch kind {
+        case "task_started", "turn_started": return true
+        case "task_complete", "turn_complete", "turn_aborted": return false
+        default: return nil
+        }
+    }
+}
+
+/// Apps with a claude or codex process inside them: Claude, ChatGPT/Codex, or the terminal you started one in.
+@MainActor
+func agentApps() -> Set<pid_t> {
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+    var size = 0
+    guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return [] }
+    let stride = MemoryLayout<kinfo_proc>.stride
+    var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
+    size = procs.count * stride
+    guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return [] }
+    var parent: [pid_t: pid_t] = [:], agents: [pid_t] = []
+    for p in procs.prefix(size / stride) {
+        let pid = p.kp_proc.p_pid
+        parent[pid] = p.kp_eproc.e_ppid
+        let name = withUnsafeBytes(of: p.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        // The Claude Code installer names its binary after the version (…/claude/versions/2.1.3).
+        if name == "claude" || name == "codex" || (name.first?.isNumber == true && executablePath(pid).contains("/claude/versions/")) {
+            agents.append(pid)
+        }
+    }
+    let apps = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map(\.processIdentifier))
+    var hosts = Set<pid_t>()
+    for a in agents {
+        var p = a
+        for _ in 0..<64 where p > 1 {
+            if apps.contains(p) { hosts.insert(p); break }
+            p = parent[p] ?? 0
+        }
+    }
+    return hosts
+}
+
+func executablePath(_ pid: pid_t) -> String {
+    var buf = [CChar](repeating: 0, count: 4096)
+    return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
+}
+
+// MARK: - Are you working? Keyboard and mouse idle time, as in Midnight Oil. No permission needed.
+
+func idleSeconds() -> Double {
+    let kinds: [CGEventType] = [.mouseMoved, .keyDown, .leftMouseDown, .rightMouseDown,
+                                .scrollWheel, .leftMouseDragged, .flagsChanged]
+    return kinds.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
+}
+
+func screenLocked() -> Bool {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    return (session?["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue == true || CGDisplayIsAsleep(CGMainDisplayID()) != 0
+}
+
+struct Sample {
+    var agents: [(agent: String, log: String)] = []
+    var idle: Double = 0
+    var locked = false
+    var front = ""
+    var inAgentApp = false
+    var bucket: Bucket = .away
+    var agentNames: [String] { Array(Set(agents.map(\.agent))).sorted() }
+
+    @MainActor
+    static func take(_ logs: AgentLogs, at now: Date) -> Sample {
+        var s = Sample()
+        s.agents = logs.running(at: now)
+        s.idle = idleSeconds()
+        s.locked = screenLocked()
+        let front = NSWorkspace.shared.frontmostApplication
+        s.front = front?.localizedName ?? "?"
+        if !s.agents.isEmpty, let f = front { s.inAgentApp = agentApps().contains(f.processIdentifier) }
+        s.bucket = classify(locked: s.locked, idle: s.idle, agentRunning: !s.agents.isEmpty, inAgentApp: s.inAgentApp)
+        return s
+    }
+
+    var status: String {
+        if agentNames.isEmpty { return "No agent running" }
+        let who = agentNames.joined(separator: " and ") + (agentNames.count > 1 ? " are running" : " is running")
+        switch bucket {
+        case .watching: return who + " · you’re watching"
+        case .alongside: return who + " · you’re working alongside"
+        case .away, .solo: return who + " · you’re away"
+        }
+    }
+}
+
+// MARK: - History: ~/Library/Application Support/Watched Pot/history.json
+
+enum Store {
+    /// Seconds per bucket per day, plus "agents": seconds any agent was running, whatever you were doing.
+    struct File: Codable { var firstSeen: Date; var days: [String: [String: Int]] }
+    static let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent(appName).appendingPathComponent("history.json")
+    static var file = load()
+
+    static func load() -> File {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: url) {
+            if let f = try? d.decode(File.self, from: data) { return f }
+            // Never overwrite a history we can't read: keep it next to the new one.
+            try? FileManager.default.moveItem(at: url, to: url.deletingPathExtension().appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970)).json"))
+        }
+        return File(firstSeen: Date(), days: [:])
+    }
+    static func add(_ secs: Int, _ key: String, on day: String) { file.days[day, default: [:]][key, default: 0] += secs }
+    static func save() {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let e = JSONEncoder()
+        e.dateEncodingStrategy = .iso8601
+        e.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try? e.encode(file).write(to: url, options: .atomic)
+    }
+    static func totals(_ day: String) -> Totals { Totals(secs: file.days[day] ?? [:]) }
+}
+
+enum Day {
+    static let format: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+    /// 2 AM on Friday still belongs to Thursday.
+    static func of(_ t: Date) -> Date { Calendar.current.startOfDay(for: t.addingTimeInterval(-Double(Rule.dayStartHour) * 3600)) }
+    static func key(_ t: Date) -> String { format.string(from: of(t)) }
+}
+
+struct Totals {
+    var secs: [String: Int]
+    subscript(_ b: Bucket) -> Double { Double(secs[b.rawValue] ?? 0) }
+    var agents: Double { Double(secs["agents"] ?? 0) }
+    var atMac: Double { self[.watching] + self[.alongside] + self[.solo] }
+    func share(_ b: Bucket) -> Int { atMac > 0 ? Int((self[b] / atMac * 100).rounded()) : 0 }
+}
+
+struct WeekDay { let label: String; let totals: Totals; let tracked: Bool; let isToday: Bool }
+
+func lastSevenDays(_ now: Date = Date()) -> [WeekDay] {
+    let today = Day.of(now), first = Day.of(Store.file.firstSeen)
+    let name = DateFormatter()
+    name.setLocalizedDateFormatFromTemplate("EEE")
+    return (0..<7).map { i in
+        let d = Calendar.current.date(byAdding: .day, value: i - 6, to: today)!
+        return WeekDay(label: name.string(from: d), totals: Store.totals(Day.format.string(from: d)), tracked: d >= first, isToday: i == 6)
+    }
+}
+
+func duration(_ s: Double) -> String {
+    let m = Int(s / 60)
+    if m < 60 { return "\(m)m" }
+    return m % 60 == 0 ? "\(m / 60)h" : "\(m / 60)h \(m % 60)m"
+}
+
+func spokenDuration(_ s: Double) -> String {
+    let m = Int(s / 60), h = m / 60, r = m % 60
+    if m < 60 { return m == 1 ? "1 minute" : "\(m) minutes" }
+    let hours = h == 1 ? "1 hour" : "\(h) hours"
+    return r == 0 ? hours : "\(hours) \(r) minutes"
+}
+
+// MARK: - The pot (20 x 20 grid, y up, flat shapes, like Midnight Oil's lantern)
+
+/// With no `contents` the pot is solid (menu bar, app icon). Otherwise its body is an outline, filled from the
+/// bottom with layers whose fractions add up to 1. Steam rises while an agent is running.
+func drawPot(in r: NSRect, flipped: Bool = false, ink: NSColor, contents: [(NSColor, Double)]? = nil,
+             steam: Bool, steamInk: NSColor? = nil, line: CGFloat) {
+    let k = min(r.width, r.height) / 20, w = line / k   // stroke width in grid units
+    NSGraphicsContext.saveGraphicsState()
+    let t = NSAffineTransform()
+    t.translateX(by: r.midX - 10 * k, yBy: flipped ? r.midY + 10 * k : r.midY - 10 * k)
+    t.scaleX(by: k, yBy: flipped ? -k : k)
+    t.concat()
+    func P(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: x, y: y) }
+
+    let body = NSBezierPath()
+    body.move(to: P(3.6, 11))
+    body.line(to: P(3.6, 4.6))
+    body.curve(to: P(6.6, 1.4), controlPoint1: P(3.6, 2.7), controlPoint2: P(4.8, 1.4))
+    body.line(to: P(13.4, 1.4))
+    body.curve(to: P(16.4, 4.6), controlPoint1: P(15.2, 1.4), controlPoint2: P(16.4, 2.7))
+    body.line(to: P(16.4, 11))
+    body.close()
+    if let layers = contents {
+        NSGraphicsContext.saveGraphicsState()
+        body.addClip()
+        var y: CGFloat = 1.4
+        for (color, f) in layers {
+            let h = 9.6 * CGFloat(max(0, f))
+            color.setFill()
+            NSRect(x: 3.6, y: y, width: 12.8, height: h).fill()
+            y += h
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        body.lineWidth = w
+        ink.setStroke()
+        body.stroke()
+    } else {
+        ink.setFill()
+        body.fill()
+    }
+    ink.setFill()
+    NSBezierPath(roundedRect: NSRect(x: 2.2, y: 11, width: 15.6, height: 1.8), xRadius: 0.9, yRadius: 0.9).fill()   // rim
+    NSBezierPath(roundedRect: NSRect(x: 0.4, y: 7.8, width: 3.4, height: 1.6), xRadius: 0.8, yRadius: 0.8).fill()   // handles
+    NSBezierPath(roundedRect: NSRect(x: 16.2, y: 7.8, width: 3.4, height: 1.6), xRadius: 0.8, yRadius: 0.8).fill()
+    if steam {
+        (steamInk ?? ink).setStroke()
+        for x: CGFloat in [6.6, 10, 13.4] {
+            let s = NSBezierPath()
+            s.move(to: P(x, 14.2))
+            s.curve(to: P(x, 19.4), controlPoint1: P(x + 1.7, 16), controlPoint2: P(x - 1.7, 17.6))
+            s.lineWidth = w
+            s.lineCapStyle = .round
+            s.stroke()
+        }
+    }
+    NSGraphicsContext.restoreGraphicsState()
+}
+
+// MARK: - The view at the top of the menu: today bucket by bucket, then the pot for the last seven days
+
+final class SummaryView: NSView {
+    static let size = NSSize(width: 300, height: 304)
+    var sample = Sample()
+    var today = Totals(secs: [:])
+    var week: [WeekDay] = []
+    var drawsBackground = false   // only for --preview
+
+    override var isFlipped: Bool { true }
+
+    /// The last 7 days added up, counting only days since the app was installed.
+    private var potTotals: Totals {
+        var sum = Totals(secs: [:])
+        for d in week where d.tracked { for (k, v) in d.totals.secs { sum.secs[k, default: 0] += v } }
+        return sum
+    }
+    private var potTitle: String {
+        guard let first = week.first(where: \.tracked), !week[0].tracked else { return "Last 7 days" }
+        return first.isToday ? "Today" : "Since \(first.label)"
+    }
+
+    @discardableResult
+    private func text(_ s: String, _ font: NSFont, _ color: NSColor, x: CGFloat, y: CGFloat, align: NSTextAlignment = .left) -> NSSize {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let size = (s as NSString).size(withAttributes: attrs)
+        (s as NSString).draw(at: NSPoint(x: align == .right ? x - size.width : x, y: y), withAttributes: attrs)
+        return size
+    }
+
+    /// A big number with a small label after it, sharing one baseline.
+    private func figure(_ value: String, _ size: CGFloat, label: String, x: CGFloat, y: CGFloat) {
+        let big = NSFont.monospacedDigitSystemFont(ofSize: size, weight: .light), small = NSFont.systemFont(ofSize: 13)
+        let w = text(value, big, .labelColor, x: x - 1, y: y).width
+        text(label, small, .secondaryLabelColor, x: x + w + 5, y: y + big.ascender - small.ascender)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if drawsBackground { NSColor.windowBackgroundColor.setFill(); bounds.fill() }
+        let pad: CGFloat = 14, W = bounds.width, body = NSFont.systemFont(ofSize: 13), small = NSFont.systemFont(ofSize: 11.5)
+        let digits = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        var y: CGFloat = 6
+
+        text(sample.status, small, .secondaryLabelColor, x: pad, y: y)
+        y += 22
+        figure(duration(today[.watching]), 30, label: "watching agents today", x: pad, y: y)
+        y += 42
+        text("Agents ran \(duration(today.agents)) · you were at your Mac for \(duration(today.atMac))", small, .secondaryLabelColor, x: pad, y: y)
+        y += 26
+
+        // Today, bucket by bucket. The dots are also the key to the pot below.
+        for b in Bucket.allCases {
+            let ink: NSColor = b == .away ? .secondaryLabelColor : .labelColor
+            b.color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: pad, y: y + 5, width: 8, height: 8)).fill()
+            text(b.title, body, ink, x: pad + 16, y: y)
+            text(duration(today[b]), digits, ink, x: W - pad - 44, y: y, align: .right)
+            if b != .away { text("\(today.share(b))%", digits, .secondaryLabelColor, x: W - pad, y: y, align: .right) }
+            y += 21
+        }
+        y += 8
+        NSColor.separatorColor.setFill()
+        NSRect(x: pad, y: y, width: W - pad * 2, height: 1).fill()
+        y += 14
+
+        // The pot: the last 7 days added up, solo work at the bottom and watching on top.
+        let sum = potTotals
+        let pot = NSRect(x: pad - 4, y: y, width: 92, height: 92)
+        let layers = sum.atMac > 0 ? [Bucket.solo, .alongside, .watching].map { ($0.color, sum[$0] / sum.atMac) } : []
+        drawPot(in: pot, flipped: true, ink: .secondaryLabelColor, contents: layers,
+                steam: !sample.agents.isEmpty, steamInk: .tertiaryLabelColor, line: 1.5)
+        let tx = pot.maxX + 12
+        text(potTitle, .systemFont(ofSize: 12, weight: .semibold), .labelColor, x: tx, y: y + 6)
+        figure(duration(sum[.watching]), 22, label: "watching", x: tx, y: y + 24)
+        text("\(sum.share(.watching))% of your time at the Mac", small, .secondaryLabelColor, x: tx, y: y + 56)
+        text("Agents ran \(duration(sum.agents))", small, .secondaryLabelColor, x: tx, y: y + 73)
+    }
+
+    // VoiceOver reads the whole summary as one piece of text.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityLabel() -> String? {
+        let split = Bucket.allCases.map { "\($0.title) \(spokenDuration(today[$0]))" }.joined(separator: ", ")
+        let sum = potTotals
+        return "\(sample.status). Today: \(split). Agents ran \(spokenDuration(today.agents)). "
+            + "\(potTitle): watching \(spokenDuration(sum[.watching])), \(sum.share(.watching)) percent of your time at the Mac. "
+            + "Agents ran \(spokenDuration(sum.agents))."
+    }
+}
+
+// MARK: - App
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    let summary = SummaryView(frame: NSRect(origin: .zero, size: SummaryView.size))
+    let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    let logs = AgentLogs()
+    let trace = CommandLine.arguments.contains("--trace")
+    var sample = Sample()
+    var lastTick = Date()
+    var timer: Timer?
+    // A quiet stretch that reaches 5 minutes is Away from its start, so remember what it was credited as.
+    var quietSince = Date.distantPast
+    var quietLedger: [(day: String, bucket: Bucket, secs: Int)] = []
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        let menu = NSMenu()
+        menu.delegate = self
+        let top = NSMenuItem()
+        top.view = summary
+        menu.addItem(top)
+        menu.addItem(.separator())
+        loginItem.target = self
+        menu.addItem(loginItem)
+        let quit = NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        menu.addItem(quit)
+        item.menu = menu
+        item.button?.imagePosition = .imageLeft
+        item.button?.setAccessibilityLabel(appName)
+
+        let t = Timer(timeInterval: Rule.tick, target: self, selector: #selector(tick), userInfo: nil, repeats: true)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        tick()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        tick()
+    }
+
+    @objc func tick() {
+        let now = Date()
+        let secs = Int(min(now.timeIntervalSince(lastTick), 2 * Rule.tick).rounded())   // don't count time the Mac was asleep
+        lastTick = now
+        sample = Sample.take(logs, at: now)
+        record(sample, secs: secs, at: now)
+        if trace {
+            let t = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .medium)
+            let agents = sample.agentNames.isEmpty ? "none" : sample.agentNames.joined(separator: "+")
+            print("\(t)  \(sample.bucket.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)) +\(secs)s  agents: \(agents)  idle: \(Int(sample.idle))s  "
+                  + "front: \(sample.front)\(sample.inAgentApp ? " (agent's app)" : "")\(sample.locked ? "  locked" : "")")
+            fflush(stdout)
+        }
+        refresh()
+    }
+
+    func record(_ s: Sample, secs: Int, at now: Date) {
+        let lastInput = now.addingTimeInterval(-s.idle)
+        if lastInput.timeIntervalSince(quietSince) > 1 { quietSince = lastInput; quietLedger.removeAll() }
+        guard secs > 0 else { return }
+        let day = Day.key(now)
+        if s.bucket == .away {
+            for q in quietLedger { Store.add(-q.secs, q.bucket.rawValue, on: q.day); Store.add(q.secs, Bucket.away.rawValue, on: q.day) }
+            quietLedger.removeAll()
+        } else {
+            quietLedger.append((day, s.bucket, secs))
+        }
+        Store.add(secs, s.bucket.rawValue, on: day)
+        if !s.agents.isEmpty { Store.add(secs, "agents", on: day) }
+        Store.save()
+    }
+
+    func refresh() {
+        let today = Store.totals(Day.key(Date()))
+        summary.sample = sample
+        summary.today = today
+        summary.week = lastSevenDays()
+        summary.needsDisplay = true
+        guard let b = item.button else { return }
+        let running = !sample.agents.isEmpty
+        let icon = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { r in
+            drawPot(in: r, ink: .black, steam: running, line: 1.3)
+            return true
+        }
+        icon.isTemplate = true   // black on light menu bars, white on dark
+        b.image = icon
+        b.attributedTitle = NSAttributedString(string: " " + duration(today[.watching]), attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)])
+        b.toolTip = "\(duration(today[.watching])) watching today. \(sample.status)."
+        b.setAccessibilityValue("\(spokenDuration(today[.watching])) watching today")
+    }
+
+    @objc func toggleLogin() {
+        let svc = SMAppService.mainApp
+        do {
+            if svc.status == .enabled { try svc.unregister() } else { try svc.register() }
+            if svc.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "Couldn’t change Open at Login"
+            a.informativeText = error.localizedDescription + "\n\nMove \(appName) to your Applications folder and try again."
+            a.runModal()
+        }
+    }
+}
+
+// MARK: - Command line: --now explains the current sample, --preview and --iconset render images
+
+@MainActor
+func printNow() {
+    let now = Date(), s = Sample.take(AgentLogs(), at: now), t = Store.totals(Day.key(now))
+    print("Agents running:  \(s.agents.isEmpty ? "none" : s.agentNames.joined(separator: ", "))")
+    for a in s.agents { print("  \(a.agent): \(a.log)") }
+    print("Last input:      \(Int(s.idle))s ago")
+    print("Screen locked:   \(s.locked ? "yes" : "no")")
+    print("Front app:       \(s.front)\(s.inAgentApp ? " (an agent runs in it)" : "")")
+    print("This sample:     \(s.bucket.title)")
+    print("Today so far:    " + Bucket.allCases.map { "\($0.title) \(duration(t[$0]))" }.joined(separator: ", ")
+          + ". Agents ran \(duration(t.agents)).")
+    print("History:         \(Store.url.path)")
+}
+
+@MainActor
+enum Render {
+    static func png(_ w: CGFloat, _ h: CGFloat, to url: URL, scale: CGFloat = 2, _ body: () -> Void) {
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(w * scale), pixelsHigh: Int(h * scale), bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = NSSize(width: w, height: h)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        body()
+        NSGraphicsContext.restoreGraphicsState()
+        try! rep.representation(using: .png, properties: [:])!.write(to: url)
+    }
+
+    /// The menu's summary with your real history, light and dark, for checking the layout.
+    static func preview(to dir: String) {
+        let s = SummaryView.size, gap: CGFloat = 16
+        let out = URL(fileURLWithPath: dir).appendingPathComponent("preview.png")
+        var views: [SummaryView] = []
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let v = SummaryView(frame: NSRect(origin: .zero, size: s))
+            v.appearance = NSAppearance(named: name)
+            v.drawsBackground = true
+            v.sample = Sample.take(AgentLogs(), at: Date())
+            v.today = Store.totals(Day.key(Date()))
+            v.week = lastSevenDays()
+            views.append(v)
+        }
+        let reps = views.map { v -> NSBitmapImageRep in
+            let r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
+            v.cacheDisplay(in: v.bounds, to: r)
+            return r
+        }
+        png(s.width * 2 + gap * 3, s.height + gap * 2, to: out) {
+            NSColor(white: 0.5, alpha: 1).setFill()
+            NSRect(x: 0, y: 0, width: s.width * 2 + gap * 3, height: s.height + gap * 2).fill()
+            for (i, r) in reps.enumerated() { r.draw(in: NSRect(x: gap + CGFloat(i) * (s.width + gap), y: gap, width: s.width, height: s.height)) }
+        }
+        print("Wrote \(out.path)")
+    }
+
+    /// A white pot with orange steam on a dark tile, drawn here so the repo needs no image files.
+    static func iconset(to dir: String) {
+        let url = URL(fileURLWithPath: dir)
+        try! FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        for (name, px) in [("16x16", 16), ("16x16@2x", 32), ("32x32", 32), ("32x32@2x", 64), ("128x128", 128),
+                           ("128x128@2x", 256), ("256x256", 256), ("256x256@2x", 512), ("512x512", 512), ("512x512@2x", 1024)] {
+            let s = CGFloat(px)
+            png(s, s, to: url.appendingPathComponent("icon_\(name).png"), scale: 1) {
+                let tile = NSBezierPath(roundedRect: NSRect(x: s * 0.098, y: s * 0.098, width: s * 0.804, height: s * 0.804),
+                                        xRadius: s * 0.18, yRadius: s * 0.18)
+                NSGraphicsContext.saveGraphicsState()
+                let shadow = NSShadow()
+                shadow.shadowOffset = NSSize(width: 0, height: -s * 0.012)
+                shadow.shadowBlurRadius = s * 0.025
+                shadow.shadowColor = NSColor(white: 0, alpha: 0.3)
+                shadow.set()
+                NSColor(white: 0.08, alpha: 1).setFill()
+                tile.fill()
+                NSGraphicsContext.restoreGraphicsState()
+                drawPot(in: NSRect(x: s * 0.2, y: s * 0.19, width: s * 0.6, height: s * 0.6), ink: .white, steam: true,
+                        steamInk: NSColor(srgbRed: 1, green: 0.62, blue: 0.04, alpha: 1), line: max(1, s * 0.03))
+            }
+        }
+    }
+}
+
+// MARK: - Entry point
+
+let args = CommandLine.arguments
+if args.contains("--now") {
+    MainActor.assumeIsolated { printNow() }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--preview"), i + 1 < args.count {
+    MainActor.assumeIsolated { Render.preview(to: args[i + 1]) }
+    exit(0)
+}
+if let i = args.firstIndex(of: "--iconset"), i + 1 < args.count {
+    MainActor.assumeIsolated { Render.iconset(to: args[i + 1]) }
+    exit(0)
+}
+// One copy at a time, or two would count the same minutes into one history.
+if NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "local.watchedpot")
+    .contains(where: { $0.processIdentifier != getpid() }) {
+    print("\(appName) is already running.")
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = MainActor.assumeIsolated { AppDelegate() }
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
