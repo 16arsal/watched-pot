@@ -407,7 +407,7 @@ final class SummaryView: NSView {
         y += 22
         figure(duration(today[.watching]), 30, label: "watching agents today", x: pad, y: y)
         y += 42
-        text("Agents ran \(duration(today.agents)) · you were at your Mac for \(duration(today.atMac))", small, .secondaryLabelColor, x: pad, y: y)
+        text("Agents ran \(duration(today.agents)) · at your Mac \(duration(today.atMac))", small, .secondaryLabelColor, x: pad, y: y)
         y += 26
 
         // Today, bucket by bucket. The dots are also the key to the pot below.
