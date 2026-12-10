@@ -1,7 +1,7 @@
 // Watched Pot: a watched pot never boils. How much of your day goes to watching an AI coding agent run?
 // Every 15 seconds it asks two questions: is a Claude Code or Codex turn in progress
 // (read from their own session logs), and are you using the keyboard or mouse?
-// Each sample lands in one bucket: Watching the agent, Working alongside, Working solo or Away.
+// Each sample lands in one bucket: Watching the agent, Waiting on you, Working alongside, Working solo or Away.
 // Agents run, you work. Nothing leaves your Mac: no network, no accounts, no tracking.
 
 import AppKit
@@ -12,18 +12,22 @@ let appName = "Watched Pot"
 // MARK: - The rule (README.md quotes these numbers)
 
 enum Rule {
-    static let tick: Double = 15            // seconds between samples
-    static let active: Double = 60          // keyboard or mouse in the last minute: you're doing something
-    static let awayAfter: Double = 5 * 60   // no input for 5 minutes: away, counted from your last input
-    static let quietTurn: Double = 5 * 60   // a turn whose log goes quiet for 5 minutes stops counting
-    static let dayStartHour = 5             // a day runs 5 AM to 5 AM, so a late night counts toward the day it started
+    static let tick: Double = 15             // seconds between samples
+    static let active: Double = 60           // keyboard or mouse in the last minute: you're doing something
+    static let awayAfter: Double = 5 * 60    // no input for 5 minutes: away, counted from your last input
+    static let quietTurn: Double = 5 * 60    // a running turn whose log goes quiet for 5 minutes stops counting
+    static let commandPrompt: Double = 5     // a shell command that hasn't started 5 s after the call is waiting for approval
+    static let quickToolPrompt: Double = 15  // a file read or edit still pending after 15 s is waiting for approval
+    static let longestWait: Double = 30 * 60 // a prompt left unanswered for 30 minutes stops counting
+    static let dayStartHour = 5              // a day runs 5 AM to 5 AM, so a late night counts toward the day it started
 }
 
 enum Bucket: String, CaseIterable {
-    case watching, alongside, solo, away
+    case watching, waiting, alongside, solo, away
     var title: String {
         switch self {
         case .watching: return "Watching the agent"
+        case .waiting: return "Waiting on you"
         case .alongside: return "Working alongside"
         case .solo: return "Working solo"
         case .away: return "Away"
@@ -32,6 +36,7 @@ enum Bucket: String, CaseIterable {
     var color: NSColor {
         switch self {
         case .watching: return .systemOrange
+        case .waiting: return .systemPurple
         case .alongside: return .systemBlue
         case .solo: return .systemGreen
         case .away: return .tertiaryLabelColor
@@ -40,56 +45,162 @@ enum Bucket: String, CaseIterable {
 }
 
 /// Every sample goes to exactly one bucket.
-func classify(locked: Bool, idle: Double, agentRunning: Bool, inAgentApp: Bool) -> Bucket {
+func classify(locked: Bool, idle: Double, agentRunning: Bool, agentWaiting: Bool, inAgentApp: Bool) -> Bucket {
     if locked || idle >= Rule.awayAfter { return .away }
+    if agentWaiting { return .waiting }   // an agent has stopped to ask you something
     if !agentRunning { return .solo }
     if idle < Rule.active && !inAgentApp { return .alongside }
     return .watching   // an agent is running and you're idle, or you're in the app it runs in
 }
 
-// MARK: - Is an agent running? Read the session logs Claude Code and Codex already write.
+// MARK: - Processes: which app an agent runs in, and whether its tool call has started a command
 
-final class AgentLogs {
-    private var seen: [String: (mtime: Date, inTurn: Bool)] = [:]
-    private let home = FileManager.default.homeDirectoryForCurrentUser
+struct Processes {
+    struct Proc { let ppid: pid_t; let name: String; let started: Date }
+    var all: [pid_t: Proc] = [:]
 
-    /// Session logs with a turn in progress right now.
-    func running(at now: Date) -> [(agent: String, log: String)] {
-        var out: [(String, String)] = []
-        for (agent, root, claude) in [("Claude Code", ".claude/projects", true), ("Codex", ".codex/sessions", false)] {
-            for log in recentLogs(home.appendingPathComponent(root), claude: claude, now: now).sorted()
-            where inTurn(log, claude: claude) { out.append((agent, log)) }
+    static func snapshot() -> Processes {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return Processes() }
+        let stride = MemoryLayout<kinfo_proc>.stride
+        var list = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
+        size = list.count * stride
+        guard sysctl(&mib, 4, &list, &size, nil, 0) == 0 else { return Processes() }
+        var out = Processes()
+        for p in list.prefix(size / stride) {
+            let name = withUnsafeBytes(of: p.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            let t = p.kp_proc.p_un.__p_starttime
+            out.all[p.kp_proc.p_pid] = Proc(ppid: p.kp_eproc.e_ppid, name: name,
+                                            started: Date(timeIntervalSince1970: Double(t.tv_sec) + Double(t.tv_usec) / 1e6))
         }
         return out
     }
 
-    /// Logs written in the last 5 minutes. Claude Code keeps a session's subagents in <session>/subagents/,
-    /// so their writes keep the parent session's turn alive.
-    private func recentLogs(_ root: URL, claude: Bool, now: Date) -> Set<String> {
+    /// Claude Code processes. Its installer names the binary after the version (…/claude/versions/2.1.3).
+    var claude: [pid_t] {
+        all.compactMap { pid, p in
+            p.name == "claude" || (p.name.first?.isNumber == true && executablePath(pid).contains("/claude/versions/")) ? pid : nil
+        }
+    }
+    var codex: [pid_t] { all.compactMap { $1.name == "codex" ? $0 : nil } }
+
+    func hasChild(of pid: pid_t, startedAfter t: Date) -> Bool {
+        all.values.contains { $0.ppid == pid && $0.started >= t }
+    }
+
+    /// Apps with a claude or codex process inside them: Claude, ChatGPT/Codex, or the terminal you started one in.
+    @MainActor
+    func agentApps() -> Set<pid_t> {
+        let apps = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map(\.processIdentifier))
+        var hosts = Set<pid_t>()
+        for a in claude + codex {
+            var p = a
+            for _ in 0..<64 where p > 1 {
+                if apps.contains(p) { hosts.insert(p); break }
+                p = all[p]?.ppid ?? 0
+            }
+        }
+        return hosts
+    }
+}
+
+func executablePath(_ pid: pid_t) -> String {
+    var buf = [CChar](repeating: 0, count: 4096)
+    return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
+}
+
+func workingDirectory(_ pid: pid_t) -> String? {
+    var info = proc_vnodepathinfo()
+    let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+    guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else { return nil }
+    return withUnsafeBytes(of: info.pvi_cdir.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+}
+
+// MARK: - Is an agent running, or waiting on you? Read the session logs Claude Code and Codex already write.
+
+/// Where a session's latest turn stands, read from the end of its log.
+enum TurnState {
+    case done
+    case busy                                           // the model is working, or a tool is running
+    case tool(name: String, since: Date, cwd: String)   // a tool call that hasn't returned yet
+}
+
+struct Turn { let agent: String; let log: String; let waiting: Bool }
+
+final class AgentLogs {
+    private var seen: [String: (mtime: Date, state: TurnState)] = [:]
+    private let home = FileManager.default.homeDirectoryForCurrentUser
+    private static let stamp: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    /// Sessions with a turn in progress right now, each running or waiting on you.
+    func turns(at now: Date, processes: Processes) -> [Turn] {
+        var out: [Turn] = []
+        for (agent, root, claude) in [("Claude Code", ".claude/projects", true), ("Codex", ".codex/sessions", false)] {
+            for (log, lastWrite) in recentLogs(home.appendingPathComponent(root), claude: claude, now: now).sorted(by: { $0.key < $1.key }) {
+                let quiet = now.timeIntervalSince(lastWrite) >= Rule.quietTurn
+                switch state(log, claude: claude) {
+                case .done:
+                    continue
+                case .busy:
+                    if !quiet { out.append(Turn(agent: agent, log: log, waiting: false)) }
+                case let .tool(name, since, cwd):
+                    if AgentLogs.waitsOnYou(tool: name, since: since, cwd: cwd, now: now, processes: processes) {
+                        if now.timeIntervalSince(since) < Rule.longestWait { out.append(Turn(agent: agent, log: log, waiting: true)) }
+                    } else if !quiet {
+                        out.append(Turn(agent: agent, log: log, waiting: false))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// A tool call that hasn't come back is waiting on you when it asks you a question, when a tool that
+    /// finishes in a moment (reading or editing a file) is still pending, or when a shell command hasn't
+    /// started yet. A running command shows up as a new process of the session's claude process; a
+    /// permission prompt doesn't. Anything else (subagents, MCP tools, web fetches) counts as running.
+    static func waitsOnYou(tool: String, since: Date, cwd: String, now: Date, processes: Processes) -> Bool {
+        let age = now.timeIntervalSince(since)
+        if ["AskUserQuestion", "ExitPlanMode"].contains(tool) { return true }
+        if ["Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "TodoWrite"].contains(tool) { return age > Rule.quickToolPrompt }
+        guard tool == "Bash", age > Rule.commandPrompt else { return false }
+        let all = processes.claude
+        let owners = all.filter { workingDirectory($0) == cwd }   // the session's own claude process, by folder
+        return !(owners.isEmpty ? all : owners).contains { processes.hasChild(of: $0, startedAfter: since.addingTimeInterval(-2)) }
+    }
+
+    /// Logs written in the last 30 minutes, with their last write. Claude Code keeps a session's subagents
+    /// in <session>/subagents/, so their writes keep the parent session's turn alive.
+    private func recentLogs(_ root: URL, claude: Bool, now: Date) -> [String: Date] {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .isDirectoryKey]
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
-        else { return [] }
-        var logs = Set<String>()
+        else { return [:] }
+        var logs: [String: Date] = [:]
         for case let url as URL in files {
             if url.lastPathComponent == "tool-results" { files.skipDescendants(); continue }
             guard url.pathExtension == "jsonl",
                   let m = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate,
-                  now.timeIntervalSince(m) < Rule.quietTurn else { continue }
+                  now.timeIntervalSince(m) < max(Rule.quietTurn, Rule.longestWait) else { continue }
             var log = url.path
             if claude, let r = log.range(of: "/subagents/") { log = log[..<r.lowerBound] + ".jsonl" }
-            logs.insert(log)
+            logs[log] = max(logs[log] ?? .distantPast, m)
         }
         return logs
     }
 
-    /// Looks back from the end of the log for the last line that starts or ends a turn.
-    private func inTurn(_ path: String, claude: Bool) -> Bool {
+    /// Looks back from the end of the log for the last line that starts, continues or ends a turn.
+    private func state(_ path: String, claude: Bool) -> TurnState {
         let url = URL(fileURLWithPath: path)
-        guard let m = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return false }
-        if let s = seen[path], s.mtime == m { return s.inTurn }
+        guard let m = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else { return .done }
+        if let s = seen[path], s.mtime == m { return s.state }
         let lines = tail(url)
         // No marker in the last 256 KB: a turn is busy writing large tool output.
-        var result = !lines.isEmpty
+        var result: TurnState = lines.isEmpty ? .done : .busy
         for line in lines.reversed() {
             if let r = claude ? AgentLogs.claudeMarker(line) : AgentLogs.codexMarker(line) { result = r; break }
         }
@@ -108,77 +219,45 @@ final class AgentLogs {
         return lines
     }
 
-    /// Claude Code: your prompt or a tool result means the model is busy, and a reply that stops for a
-    /// tool call means a tool is running. A finished reply, the stop hook summary or an interrupt ends the turn.
-    static func claudeMarker(_ line: Substring) -> Bool? {
+    /// Claude Code: your prompt or a tool result means the model is working, and a reply that stops for a
+    /// tool call means the tool runs next (or asks you first). A finished reply, the stop hook summary or an
+    /// interrupt ends the turn.
+    static func claudeMarker(_ line: Substring) -> TurnState? {
         guard line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") || line.contains("\"type\":\"system\""),
               let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
               o["isSidechain"] as? Bool != true, o["isMeta"] as? Bool != true else { return nil }
         let message = o["message"] as? [String: Any]
         switch o["type"] as? String {
         case "assistant":
-            guard let stop = message?["stop_reason"] as? String else { return true }   // still streaming
-            return stop == "tool_use"
+            guard let stop = message?["stop_reason"] as? String else { return .busy }   // still streaming
+            guard stop == "tool_use" else { return .done }
+            let call = (message?["content"] as? [[String: Any]] ?? []).last { $0["type"] as? String == "tool_use" }
+            guard let name = call?["name"] as? String, let at = (o["timestamp"] as? String).flatMap(stamp.date(from:)),
+                  let cwd = o["cwd"] as? String else { return .busy }
+            return .tool(name: name, since: at, cwd: cwd)
         case "user":
             let content = message?["content"]
             let texts = (content as? String).map { [$0] } ?? (content as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }
             let notATurn = ["[Request interrupted", "<local-command", "<command-name>", "<command-message>"]
-            return !texts.contains { t in notATurn.contains { t.hasPrefix($0) } }
+            return texts.contains { t in notATurn.contains { t.hasPrefix($0) } } ? .done : .busy
         case "system":
-            return o["subtype"] as? String == "stop_hook_summary" ? false : nil
+            return o["subtype"] as? String == "stop_hook_summary" ? .done : nil
         default:
             return nil
         }
     }
 
     /// Codex marks every turn with task_started and task_complete (or turn_aborted).
-    static func codexMarker(_ line: Substring) -> Bool? {
+    static func codexMarker(_ line: Substring) -> TurnState? {
         guard line.contains("\"event_msg\""),
               let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
               o["type"] as? String == "event_msg", let kind = (o["payload"] as? [String: Any])?["type"] as? String else { return nil }
         switch kind {
-        case "task_started", "turn_started": return true
-        case "task_complete", "turn_complete", "turn_aborted": return false
+        case "task_started", "turn_started": return .busy
+        case "task_complete", "turn_complete", "turn_aborted": return .done
         default: return nil
         }
     }
-}
-
-/// Apps with a claude or codex process inside them: Claude, ChatGPT/Codex, or the terminal you started one in.
-@MainActor
-func agentApps() -> Set<pid_t> {
-    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-    var size = 0
-    guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return [] }
-    let stride = MemoryLayout<kinfo_proc>.stride
-    var procs = [kinfo_proc](repeating: kinfo_proc(), count: size / stride + 64)
-    size = procs.count * stride
-    guard sysctl(&mib, 4, &procs, &size, nil, 0) == 0 else { return [] }
-    var parent: [pid_t: pid_t] = [:], agents: [pid_t] = []
-    for p in procs.prefix(size / stride) {
-        let pid = p.kp_proc.p_pid
-        parent[pid] = p.kp_eproc.e_ppid
-        let name = withUnsafeBytes(of: p.kp_proc.p_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-        // The Claude Code installer names its binary after the version (…/claude/versions/2.1.3).
-        if name == "claude" || name == "codex" || (name.first?.isNumber == true && executablePath(pid).contains("/claude/versions/")) {
-            agents.append(pid)
-        }
-    }
-    let apps = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map(\.processIdentifier))
-    var hosts = Set<pid_t>()
-    for a in agents {
-        var p = a
-        for _ in 0..<64 where p > 1 {
-            if apps.contains(p) { hosts.insert(p); break }
-            p = parent[p] ?? 0
-        }
-    }
-    return hosts
-}
-
-func executablePath(_ pid: pid_t) -> String {
-    var buf = [CChar](repeating: 0, count: 4096)
-    return proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 ? String(cString: buf) : ""
 }
 
 // MARK: - Are you working? Keyboard and mouse idle time, as in Midnight Oil. No permission needed.
@@ -195,34 +274,45 @@ func screenLocked() -> Bool {
 }
 
 struct Sample {
-    var agents: [(agent: String, log: String)] = []
+    var turns: [Turn] = []
     var idle: Double = 0
     var locked = false
     var front = ""
     var inAgentApp = false
     var bucket: Bucket = .away
-    var agentNames: [String] { Array(Set(agents.map(\.agent))).sorted() }
+    var running: [Turn] { turns.filter { !$0.waiting } }
+    var waiting: [Turn] { turns.filter(\.waiting) }
 
     @MainActor
     static func take(_ logs: AgentLogs, at now: Date) -> Sample {
         var s = Sample()
-        s.agents = logs.running(at: now)
+        let processes = Processes.snapshot()
+        s.turns = logs.turns(at: now, processes: processes)
         s.idle = idleSeconds()
         s.locked = screenLocked()
         let front = NSWorkspace.shared.frontmostApplication
         s.front = front?.localizedName ?? "?"
-        if !s.agents.isEmpty, let f = front { s.inAgentApp = agentApps().contains(f.processIdentifier) }
-        s.bucket = classify(locked: s.locked, idle: s.idle, agentRunning: !s.agents.isEmpty, inAgentApp: s.inAgentApp)
+        if !s.turns.isEmpty, let f = front { s.inAgentApp = processes.agentApps().contains(f.processIdentifier) }
+        s.bucket = classify(locked: s.locked, idle: s.idle, agentRunning: !s.running.isEmpty,
+                            agentWaiting: !s.waiting.isEmpty, inAgentApp: s.inAgentApp)
         return s
     }
 
+    static func names(_ turns: [Turn]) -> [String] { Array(Set(turns.map(\.agent))).sorted() }
+
+    /// "Claude Code is", "Claude Code and Codex are"
+    static func who(_ turns: [Turn]) -> String {
+        let n = names(turns)
+        return n.joined(separator: " and ") + (n.count > 1 ? " are" : " is")
+    }
+
     var status: String {
-        if agentNames.isEmpty { return "No agent running" }
-        let who = agentNames.joined(separator: " and ") + (agentNames.count > 1 ? " are running" : " is running")
+        if !waiting.isEmpty { return Sample.who(waiting) + (bucket == .away ? " waiting on you · you’re away" : " waiting on you") }
+        if running.isEmpty { return "No agent running" }
         switch bucket {
-        case .watching: return who + " · you’re watching"
-        case .alongside: return who + " · you’re working alongside"
-        case .away, .solo: return who + " · you’re away"
+        case .watching: return Sample.who(running) + " running · you’re watching"
+        case .alongside: return Sample.who(running) + " running · you’re working alongside"
+        case .away, .solo, .waiting: return Sample.who(running) + " running · you’re away"
         }
     }
 }
@@ -273,8 +363,8 @@ struct Totals {
     var secs: [String: Int]
     subscript(_ b: Bucket) -> Double { Double(secs[b.rawValue] ?? 0) }
     var agents: Double { Double(secs["agents"] ?? 0) }
-    var atMac: Double { self[.watching] + self[.alongside] + self[.solo] }
-    func share(_ b: Bucket) -> Int { atMac > 0 ? Int((self[b] / atMac * 100).rounded()) : 0 }
+    var atMac: Double { self[.watching] + self[.waiting] + self[.alongside] + self[.solo] }
+    func share(_ b: Bucket) -> Int { atMac > 0 && self[b] >= 60 ? Int((self[b] / atMac * 100).rounded()) : 0 }   // under a minute shows as 0m, so 0%
 }
 
 struct WeekDay { let label: String; let totals: Totals; let tracked: Bool; let isToday: Bool }
@@ -363,7 +453,7 @@ func drawPot(in r: NSRect, flipped: Bool = false, ink: NSColor, contents: [(NSCo
 // MARK: - The view at the top of the menu: today bucket by bucket, then the pot for the last seven days
 
 final class SummaryView: NSView {
-    static let size = NSSize(width: 300, height: 304)
+    static let size = NSSize(width: 300, height: 325)
     var sample = Sample()
     var today = Totals(secs: [:])
     var week: [WeekDay] = []
@@ -428,9 +518,9 @@ final class SummaryView: NSView {
         // The pot: the last 7 days added up, solo work at the bottom and watching on top.
         let sum = potTotals
         let pot = NSRect(x: pad - 4, y: y, width: 92, height: 92)
-        let layers = sum.atMac > 0 ? [Bucket.solo, .alongside, .watching].map { ($0.color, sum[$0] / sum.atMac) } : []
+        let layers = sum.atMac > 0 ? [Bucket.solo, .alongside, .waiting, .watching].map { ($0.color, sum[$0] / sum.atMac) } : []
         drawPot(in: pot, flipped: true, ink: .secondaryLabelColor, contents: layers,
-                steam: !sample.agents.isEmpty, steamInk: .tertiaryLabelColor, line: 1.5)
+                steam: !sample.running.isEmpty, steamInk: .tertiaryLabelColor, line: 1.5)
         let tx = pot.maxX + 12
         text(potTitle, .systemFont(ofSize: 12, weight: .semibold), .labelColor, x: tx, y: y + 6)
         figure(duration(sum[.watching]), 22, label: "watching", x: tx, y: y + 24)
@@ -501,7 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         record(sample, secs: secs, at: now)
         if trace {
             let t = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .medium)
-            let agents = sample.agentNames.isEmpty ? "none" : sample.agentNames.joined(separator: "+")
+            let agents = sample.turns.isEmpty ? "none" : sample.turns.map { $0.agent + ($0.waiting ? " (waiting)" : "") }.joined(separator: ", ")
             print("\(t)  \(sample.bucket.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)) +\(secs)s  agents: \(agents)  idle: \(Int(sample.idle))s  "
                   + "front: \(sample.front)\(sample.inAgentApp ? " (agent's app)" : "")\(sample.locked ? "  locked" : "")")
             fflush(stdout)
@@ -521,7 +611,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             quietLedger.append((day, s.bucket, secs))
         }
         Store.add(secs, s.bucket.rawValue, on: day)
-        if !s.agents.isEmpty { Store.add(secs, "agents", on: day) }
+        if !s.running.isEmpty { Store.add(secs, "agents", on: day) }
         Store.save()
     }
 
@@ -532,7 +622,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         summary.week = lastSevenDays()
         summary.needsDisplay = true
         guard let b = item.button else { return }
-        let running = !sample.agents.isEmpty
+        let running = !sample.running.isEmpty
         let icon = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { r in
             drawPot(in: r, ink: .black, steam: running, line: 1.3)
             return true
@@ -565,8 +655,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 @MainActor
 func printNow() {
     let now = Date(), s = Sample.take(AgentLogs(), at: now), t = Store.totals(Day.key(now))
-    print("Agents running:  \(s.agents.isEmpty ? "none" : s.agentNames.joined(separator: ", "))")
-    for a in s.agents { print("  \(a.agent): \(a.log)") }
+    print("Agents running:  \(s.running.isEmpty ? "none" : Sample.names(s.running).joined(separator: ", "))")
+    print("Waiting on you:  \(s.waiting.isEmpty ? "none" : Sample.names(s.waiting).joined(separator: ", "))")
+    for t in s.turns { print("  \(t.agent)\(t.waiting ? " (waiting on you)" : ""): \(t.log)") }
     print("Last input:      \(Int(s.idle))s ago")
     print("Screen locked:   \(s.locked ? "yes" : "no")")
     print("Front app:       \(s.front)\(s.inAgentApp ? " (an agent runs in it)" : "")")
