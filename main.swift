@@ -5,6 +5,8 @@
 // Agents run, you work. Nothing leaves your Mac: no network, no accounts, no tracking.
 
 import AppKit
+import IOKit
+import IOKit.ps
 import IOKit.pwr_mgt
 import ServiceManagement
 
@@ -544,11 +546,14 @@ final class SummaryView: NSView {
 // MARK: - App
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let summary = SummaryView(frame: NSRect(origin: .zero, size: SummaryView.size))
     let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     let awakeItem = NSMenuItem(title: "Keep Mac Awake While Agents Run", action: #selector(toggleAwake), keyEquivalent: "")
+    // Before admin access is granted the menu shows the button; after, the toggle.
+    let grantItem = NSMenuItem(title: "Allow Awake With Lid Closed (Admin)…", action: #selector(grantLid), keyEquivalent: "")
+    let lidItem = NSMenuItem(title: "Keep Awake With Lid Closed Until Agents Finish", action: #selector(toggleLid), keyEquivalent: "")
     var awake: IOPMAssertionID?   // our request to macOS not to idle-sleep, held only while an agent runs
     let logs = AgentLogs()
     let trace = CommandLine.arguments.contains("--trace")
@@ -570,6 +575,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(loginItem)
         awakeItem.target = self
         menu.addItem(awakeItem)
+        for i in [grantItem, lidItem] {
+            i.target = self
+            i.indentationLevel = 1
+            menu.addItem(i)
+        }
         let quit = NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
@@ -586,7 +596,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         awakeItem.state = keepAwake ? .on : .off
+        showLidItems()
         tick()
+    }
+
+    func showLidItems() {
+        grantItem.isHidden = Lid.ready
+        lidItem.isHidden = !Lid.ready
+        lidItem.state = keepAwakeLidClosed ? .on : .off
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        (menuItem !== lidItem && menuItem !== grantItem) || keepAwake   // only applies while Keep Mac Awake is on
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        holdLid(false)   // never leave SleepDisabled on behind us
     }
 
     @objc func tick() {
@@ -595,7 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastTick = now
         sample = Sample.take(logs, at: now)
         record(sample, secs: secs, at: now)
-        holdAwake(keepAwake && !sample.running.isEmpty)
+        updateAwake()
         if trace {
             let t = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .medium)
             let agents = sample.turns.isEmpty ? "none" : sample.turns.map { $0.agent + ($0.waiting ? " (waiting)" : "") }.joined(separator: ", ")
@@ -653,7 +678,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleAwake() {
         keepAwake.toggle()
         awakeItem.state = keepAwake ? .on : .off
-        holdAwake(keepAwake && !sample.running.isEmpty)
+        updateAwake()
+    }
+
+    func updateAwake() {
+        let on = keepAwake && !sample.running.isEmpty
+        holdLid(on && keepAwakeLidClosed && Lid.ready && Lid.batteryOK)
+        holdAwake(on && !Lid.heldByUs)   // disablesleep already blocks idle sleep; otherwise ask as caffeinate -i does
+    }
+
+    /// Turned on when you grant admin access; untick it to let a closed lid sleep the Mac again.
+    var keepAwakeLidClosed: Bool {
+        get { UserDefaults.standard.bool(forKey: "keepAwakeLidClosed") }
+        set { UserDefaults.standard.set(newValue, forKey: "keepAwakeLidClosed") }
+    }
+
+    /// The button: asks macOS for an administrator password once (its own prompt) and installs the sudoers rule.
+    @objc func grantLid() {
+        NSApp.activate(ignoringOtherApps: true)
+        guard Lid.install() else {
+            let a = NSAlert()
+            a.messageText = "Lid-closed mode wasn’t set up"
+            a.informativeText = "The password prompt was cancelled, or the rule couldn’t be installed."
+            a.runModal()
+            return
+        }
+        keepAwakeLidClosed = true   // you asked for it, so it starts on
+        showLidItems()
+        updateAwake()
+    }
+
+    /// The toggle, once admin access is granted.
+    @objc func toggleLid() {
+        keepAwakeLidClosed.toggle()
+        showLidItems()
+        updateAwake()
+    }
+
+    /// Turns SleepDisabled on while an agent runs and off when it stops. If the lid is already closed when it
+    /// stops, the Mac is put to sleep straight away rather than staying awake in your bag. Because whether we hold
+    /// it is saved, a crash is undone on the next tick after the app opens again.
+    func holdLid(_ on: Bool) {
+        if on, !Lid.heldByUs {
+            Lid.disableSleep(true)
+        } else if !on, Lid.heldByUs, Lid.disableSleep(false), Lid.closed {
+            Lid.sleepNow()
+        }
     }
 
     /// Asks macOS not to sleep from idleness, the same request `caffeinate -i` makes. The screen can still turn
@@ -682,6 +752,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             a.informativeText = error.localizedDescription + "\n\nMove \(appName) to your Applications folder and try again."
             a.runModal()
         }
+    }
+}
+
+// MARK: - Keep the Mac awake with the lid closed (opt-in, needs an administrator once)
+
+/// Closing a MacBook's lid sleeps it whatever an app asks, unless the system-wide SleepDisabled setting is on,
+/// which only root can change (`pmset -a disablesleep 1`). Turning the option on asks once for an administrator
+/// password to add a sudoers rule that lets this user run exactly those two pmset commands, nothing else.
+enum Lid {
+    static let rulePath = "/etc/sudoers.d/watched-pot"   // no dot in the name: sudo skips files that have one
+    static var ready: Bool { FileManager.default.fileExists(atPath: rulePath) }
+
+    /// Whether we turned SleepDisabled on and haven't turned it off yet. Saved, so a crash is undone at next launch.
+    static var heldByUs: Bool {
+        get { UserDefaults.standard.bool(forKey: "lidHeld") }
+        set { UserDefaults.standard.set(newValue, forKey: "lidHeld") }
+    }
+
+    @discardableResult
+    static func disableSleep(_ on: Bool) -> Bool {
+        guard run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", on ? "1" : "0"]) else { return false }
+        heldByUs = on
+        return true
+    }
+
+    static func sleepNow() { run("/usr/bin/pmset", ["sleepnow"]) }
+
+    /// Asks for an administrator password once and installs the sudoers rule, checked by visudo first.
+    static func install() -> Bool {
+        let user = NSUserName()
+        guard user.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else { return false }
+        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1"
+        let shell = "t=$(/usr/bin/mktemp) && echo '\(rule)' > $t && /usr/sbin/visudo -cf $t >/dev/null"
+            + " && /usr/bin/install -m 0440 -o root -g wheel $t \(rulePath); r=$?; rm -f $t; exit $r"
+        let prompt = "Watched Pot wants to keep your Mac awake with the lid closed while an AI agent runs. "
+            + "This lets it run only pmset -a disablesleep 0 and 1 without asking again."
+        return run("/usr/bin/osascript", ["-e", "do shell script \"\(shell)\" with prompt \"\(prompt)\" with administrator privileges"])
+    }
+
+    /// The lid is closed and that would normally sleep the Mac. With an external display and power plugged in
+    /// (clamshell mode) a closed lid doesn't sleep it, and neither do we.
+    static var closed: Bool { flag("AppleClamshellState") && flag("AppleClamshellCausesSleep") }
+
+    static func flag(_ key: String) -> Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard root != 0 else { return false }
+        defer { IOObjectRelease(root) }
+        let v = IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+        return (v as? Bool) ?? false
+    }
+
+    /// Plugged in, or the battery has at least 20% left.
+    static var batteryOK: Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return true }
+        for ps in list {
+            guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any] else { continue }
+            if d[kIOPSPowerSourceStateKey] as? String == kIOPSBatteryPowerValue,
+               let cap = d[kIOPSCurrentCapacityKey] as? Int, let max = d[kIOPSMaxCapacityKey] as? Int, max > 0,
+               cap * 100 / max < 20 { return false }
+        }
+        return true
+    }
+
+    @discardableResult
+    static func run(_ path: String, _ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
     }
 }
 

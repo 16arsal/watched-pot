@@ -57,7 +57,7 @@ Watched Pot finds the running `claude` and `codex` processes and the app each on
   - today's watching time, how long agents ran, and how long you were at your Mac
   - today's time in each bucket, with its share of your time at the Mac
   - **the pot:** the last 7 days added up. It's filled from the bottom with working solo, then working alongside, then waiting on you, then watching on top. Until you've used the app for a week, it says "Since Wed" (or whichever day you installed it) instead of "Last 7 days", so days before you installed it never count as zero.
-  - Open at Login, Keep Mac Awake While Agents Run, and Quit.
+  - Open at Login, Keep Mac Awake While Agents Run (and, with admin access, With Lid Closed), and Quit.
 
 A day runs from 5 AM to 5 AM, as in Midnight Oil, so a late night counts toward the day it started.
 
@@ -67,12 +67,20 @@ While an agent is running, Watched Pot asks macOS not to go to sleep from idlene
 
 It's on by default. Untick **Keep Mac Awake While Agents Run** in the menu to turn it off. To see it working, look at the Preventing Sleep column in Activity Monitor's Energy tab, or run `pmset -g assertions`.
 
+#### Even with the lid closed (optional)
+
+No app can stop a closed lid from sleeping a MacBook, but an administrator can, with `pmset -a disablesleep 1`. Click **Allow Awake With Lid Closed (Admin)…** and macOS asks for your password once. Watched Pot installs `/etc/sudoers.d/watched-pot`, a rule that lets your account run exactly `pmset -a disablesleep 1` and `pmset -a disablesleep 0` and nothing else. The button then becomes a toggle, **Keep Awake With Lid Closed Until Agents Finish**, which starts on.
+
+While it's on, Watched Pot turns lid sleep off while an agent runs and back on when the turn ends or the agent waits on you. If the lid is closed by then, it puts the Mac to sleep straight away. While it holds lid sleep off it doesn't need the idle-sleep request above, so it drops it. Below 20% battery it falls back to that request, and a closed lid sleeps the Mac as usual. Quitting the app turns lid sleep back on, and if the app crashes it does so the next time it opens.
+
+A closed laptop running an agent in a bag can get hot. To remove the rule, run `sudo rm /etc/sudoers.d/watched-pot`. To check the setting, run `pmset -g | grep SleepDisabled`.
+
 ## Privacy
 
 - **Nothing leaves your Mac.** The app has no network code at all, and no accounts, analytics or tracking.
 - **What it reads:** how many seconds since your last keyboard or mouse input (a number only, never your keystrokes), the name of the front app, the process list (which processes are running, and the folder each `claude` process runs in), and the end of each recently written agent session log, which it scans to find where turns start and end. It keeps nothing from those logs.
 - **What it writes:** one file, `~/Library/Application Support/Watched Pot/history.json`, with the seconds in each bucket for each day, plus `agents`, the seconds any agent was running. Delete it to start over. The Keep Mac Awake setting is saved in the app's own preferences.
-- **No permission prompts:** it doesn't need Accessibility, Input Monitoring or Screen Recording.
+- **No permission prompts:** it doesn't need Accessibility, Input Monitoring or Screen Recording. The optional lid-closed mode asks for an administrator password once.
 
 ## Install
 
