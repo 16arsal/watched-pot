@@ -57,15 +57,21 @@ Watched Pot finds the running `claude` and `codex` processes and the app each on
   - today's watching time, how long agents ran, and how long you were at your Mac
   - today's time in each bucket, with its share of your time at the Mac
   - **the pot:** the last 7 days added up. It's filled from the bottom with working solo, then working alongside, then waiting on you, then watching on top. Until you've used the app for a week, it says "Since Wed" (or whichever day you installed it) instead of "Last 7 days", so days before you installed it never count as zero.
-  - Open at Login and Quit.
+  - Open at Login, Keep Mac Awake While Agents Run, and Quit.
 
 A day runs from 5 AM to 5 AM, as in Midnight Oil, so a late night counts toward the day it started.
+
+### Keeps your Mac awake while an agent runs
+
+While an agent is running, Watched Pot asks macOS not to go to sleep from idleness, the same request `caffeinate -i` makes, so a long turn doesn't stall because you stepped away. Your screen can still turn off and lock. When the turn ends, or the agent stops to wait on you, the request ends and your usual sleep settings take over. Closing a MacBook's lid still puts it to sleep.
+
+It's on by default. Untick **Keep Mac Awake While Agents Run** in the menu to turn it off. To see it working, look at the Preventing Sleep column in Activity Monitor's Energy tab, or run `pmset -g assertions`.
 
 ## Privacy
 
 - **Nothing leaves your Mac.** The app has no network code at all, and no accounts, analytics or tracking.
 - **What it reads:** how many seconds since your last keyboard or mouse input (a number only, never your keystrokes), the name of the front app, the process list (which processes are running, and the folder each `claude` process runs in), and the end of each recently written agent session log, which it scans to find where turns start and end. It keeps nothing from those logs.
-- **What it writes:** one file, `~/Library/Application Support/Watched Pot/history.json`, with the seconds in each bucket for each day, plus `agents`, the seconds any agent was running. Delete it to start over.
+- **What it writes:** one file, `~/Library/Application Support/Watched Pot/history.json`, with the seconds in each bucket for each day, plus `agents`, the seconds any agent was running. Delete it to start over. The Keep Mac Awake setting is saved in the app's own preferences.
 - **No permission prompts:** it doesn't need Accessibility, Input Monitoring or Screen Recording.
 
 ## Install

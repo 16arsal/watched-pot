@@ -5,6 +5,7 @@
 // Agents run, you work. Nothing leaves your Mac: no network, no accounts, no tracking.
 
 import AppKit
+import IOKit.pwr_mgt
 import ServiceManagement
 
 let appName = "Watched Pot"
@@ -547,6 +548,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let summary = SummaryView(frame: NSRect(origin: .zero, size: SummaryView.size))
     let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
+    let awakeItem = NSMenuItem(title: "Keep Mac Awake While Agents Run", action: #selector(toggleAwake), keyEquivalent: "")
+    var awake: IOPMAssertionID?   // our request to macOS not to idle-sleep, held only while an agent runs
     let logs = AgentLogs()
     let trace = CommandLine.arguments.contains("--trace")
     var sample = Sample()
@@ -565,6 +568,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         loginItem.target = self
         menu.addItem(loginItem)
+        awakeItem.target = self
+        menu.addItem(awakeItem)
         let quit = NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
@@ -580,6 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        awakeItem.state = keepAwake ? .on : .off
         tick()
     }
 
@@ -589,6 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastTick = now
         sample = Sample.take(logs, at: now)
         record(sample, secs: secs, at: now)
+        holdAwake(keepAwake && !sample.running.isEmpty)
         if trace {
             let t = DateFormatter.localizedString(from: now, dateStyle: .none, timeStyle: .medium)
             let agents = sample.turns.isEmpty ? "none" : sample.turns.map { $0.agent + ($0.waiting ? " (waiting)" : "") }.joined(separator: ", ")
@@ -633,6 +640,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .font: NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular)])
         b.toolTip = "\(duration(today[.watching])) watching today. \(sample.status)."
         b.setAccessibilityValue("\(spokenDuration(today[.watching])) watching today")
+    }
+
+    // MARK: Keep the Mac awake while an agent runs
+
+    /// On unless you turn it off. Stored in the app's own preferences.
+    var keepAwake: Bool {
+        get { UserDefaults.standard.object(forKey: "keepAwake") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "keepAwake") }
+    }
+
+    @objc func toggleAwake() {
+        keepAwake.toggle()
+        awakeItem.state = keepAwake ? .on : .off
+        holdAwake(keepAwake && !sample.running.isEmpty)
+    }
+
+    /// Asks macOS not to sleep from idleness, the same request `caffeinate -i` makes. The screen can still turn
+    /// off and lock, closing the lid still sleeps, and the request ends with the turn (or when the app quits).
+    func holdAwake(_ on: Bool) {
+        if on, awake == nil {
+            var id: IOPMAssertionID = 0
+            let reason = "\(Sample.who(sample.running)) running" as CFString
+            if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+                                           IOPMAssertionLevel(kIOPMAssertionLevelOn), reason, &id) == kIOReturnSuccess { awake = id }
+        } else if !on, let id = awake {
+            IOPMAssertionRelease(id)
+            awake = nil
+        }
     }
 
     @objc func toggleLogin() {
