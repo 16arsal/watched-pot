@@ -560,11 +560,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     var sample = Sample()
     var lastTick = Date()
     var timer: Timer?
+    var stopSignals: [DispatchSourceSignal] = []
     // A quiet stretch that reaches 5 minutes is Away from its start, so remember what it was credited as.
     var quietSince = Date.distantPast
     var quietLedger: [(day: String, bucket: Bucket, secs: Int)] = []
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        // `kill`, `pkill` and Ctrl-C end an app without a normal quit. Route them through terminate, so
+        // applicationWillTerminate turns lid sleep back on.
+        for sig in [SIGTERM, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+            source.resume()
+            stopSignals.append(source)
+        }
         let menu = NSMenu()
         menu.delegate = self
         let top = NSMenuItem()
