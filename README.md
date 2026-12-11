@@ -71,9 +71,16 @@ It's on by default. Untick **Keep Mac Awake While Agents Run** in the menu to tu
 
 No app can stop a closed lid from sleeping a MacBook, but an administrator can, with `pmset -a disablesleep 1`. Click **Allow Awake With Lid Closed (Admin)…** and macOS asks for your password once. Watched Pot installs `/etc/sudoers.d/watched-pot`, a rule that lets your account run exactly `pmset -a disablesleep 1` and `pmset -a disablesleep 0` and nothing else. The button then becomes a toggle, **Keep Awake With Lid Closed Until Agents Finish**, which starts on.
 
-While it's on, Watched Pot turns lid sleep off while an agent runs and back on when the turn ends or the agent waits on you. If the lid is closed by then, it puts the Mac to sleep straight away. While it holds lid sleep off it doesn't need the idle-sleep request above, so it drops it. Below 20% battery it falls back to that request, and a closed lid sleeps the Mac as usual. Quitting the app turns lid sleep back on, including when it's stopped with `kill` or Ctrl-C. If it's force-quit or crashes, it does so the next time it opens.
+While it's on, Watched Pot turns lid sleep off while an agent runs and back on when the turn ends or the agent waits on you. If the lid is closed by then, it puts the Mac to sleep straight away. While it holds lid sleep off it doesn't need the idle-sleep request above, so it drops it. Below 20% battery it falls back to that request, and a closed lid sleeps the Mac as usual.
 
-A closed laptop running an agent in a bag can get hot. To remove the rule, run `sudo rm /etc/sudoers.d/watched-pot`. To check the setting, run `pmset -g | grep SleepDisabled`.
+It's built so sleep can't stay off by accident:
+
+- **Quitting** turns lid sleep back on, including when the app is stopped with `kill` or Ctrl-C.
+- **Force quit or a crash:** while lid sleep is off, a tiny watchdog process runs alongside the app. Within 5 seconds of the app disappearing, it turns lid sleep back on.
+- **Lost access:** Watched Pot only turns lid sleep off after checking it can still turn it back on without a password. If the rule is removed while lid sleep is off, it tells you and offers **Turn Sleep Back On (Admin)…** in the menu.
+- **Restart or log out** while an agent runs: lid sleep is turned back on the next time Watched Pot opens, so turn on Open at Login if you use this.
+
+A closed laptop running an agent in a bag can get hot. To turn the feature off for good, choose **Remove Lid-Closed Access…** in the menu: one password prompt turns lid sleep back on and deletes the rule. To do it by hand, run `sudo pmset -a disablesleep 0` and `sudo rm /etc/sudoers.d/watched-pot`. To check the setting, run `pmset -g | grep SleepDisabled`.
 
 ## Privacy
 
