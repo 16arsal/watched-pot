@@ -304,18 +304,23 @@ struct Sample {
     static func names(_ turns: [Turn]) -> [String] { Array(Set(turns.map(\.agent))).sorted() }
 
     /// "Claude Code is", "Claude Code and Codex are"
-    static func who(_ turns: [Turn]) -> String {
+    /// "Claude Code is", "Claude Code and Codex are", or with `compact` "2 agents are" when there's no room for names.
+    static func who(_ turns: [Turn], compact: Bool = false) -> String {
         let n = names(turns)
+        if compact, n.count > 1 { return "\(n.count) agents are" }
         return n.joined(separator: " and ") + (n.count > 1 ? " are" : " is")
     }
 
-    var status: String {
-        if !waiting.isEmpty { return Sample.who(waiting) + (bucket == .away ? " waiting on you · you’re away" : " waiting on you") }
+    var status: String { status(compact: false) }
+
+    func status(compact: Bool) -> String {
+        if !waiting.isEmpty { return Sample.who(waiting, compact: compact) + (bucket == .away ? " waiting on you · you’re away" : " waiting on you") }
         if running.isEmpty { return "No agent running" }
+        let who = Sample.who(running, compact: compact)
         switch bucket {
-        case .watching: return Sample.who(running) + " running · you’re watching"
-        case .alongside: return Sample.who(running) + " running · you’re working alongside"
-        case .away, .solo, .waiting: return Sample.who(running) + " running · you’re away"
+        case .watching: return who + " running · you’re watching"
+        case .alongside: return who + " running · you’re working alongside"
+        case .away, .solo, .waiting: return who + " running · you’re away"
         }
     }
 }
@@ -368,6 +373,8 @@ struct Totals {
     var agents: Double { Double(secs["agents"] ?? 0) }
     var atMac: Double { self[.watching] + self[.waiting] + self[.alongside] + self[.solo] }
     func share(_ b: Bucket) -> Int { atMac > 0 && self[b] >= 60 ? Int((self[b] / atMac * 100).rounded()) : 0 }   // under a minute shows as 0m, so 0%
+    /// "39%", or "<1%" for a minute or more that rounds down to nothing.
+    func shareText(_ b: Bucket) -> String { share(b) == 0 && self[b] >= 60 ? "<1%" : "\(share(b))%" }
 }
 
 struct WeekDay { let label: String; let totals: Totals; let tracked: Bool; let isToday: Bool }
@@ -456,13 +463,19 @@ func drawPot(in r: NSRect, flipped: Bool = false, ink: NSColor, contents: [(NSCo
 // MARK: - The view at the top of the menu: today bucket by bucket, then the pot for the last seven days
 
 final class SummaryView: NSView {
-    static let size = NSSize(width: 300, height: 325)
+    static let width: CGFloat = 300
     var sample = Sample()
     var today = Totals(secs: [:])
     var week: [WeekDay] = []
     var drawsBackground = false   // only for --preview
 
     override var isFlipped: Bool { true }
+
+    /// Today's time at the Mac, bucket by bucket. Waiting on you only shows on days it happened.
+    var rows: [Bucket] { [.watching, .waiting, .alongside, .solo].filter { $0 != .waiting || today[$0] >= 60 } }
+
+    /// Tall enough for today's rows and the pot, with nothing to spare.
+    var fittingHeight: CGFloat { 207 + CGFloat(rows.count) * 21 }
 
     /// The last 7 days added up, counting only days since the app was installed.
     private var potTotals: Totals {
@@ -496,7 +509,9 @@ final class SummaryView: NSView {
         let digits = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         var y: CGFloat = 6
 
-        text(sample.status, small, .secondaryLabelColor, x: pad, y: y)
+        let room = W - pad * 2, full = sample.status(compact: false)
+        let fits = (full as NSString).size(withAttributes: [.font: small]).width <= room
+        text(fits ? full : sample.status(compact: true), small, .secondaryLabelColor, x: pad, y: y)
         y += 22
         figure(duration(today[.watching]), 30, label: "watching agents today", x: pad, y: y)
         y += 42
@@ -504,38 +519,37 @@ final class SummaryView: NSView {
         y += 26
 
         // Today, bucket by bucket. The dots are also the key to the pot below.
-        for b in Bucket.allCases {
-            let ink: NSColor = b == .away ? .secondaryLabelColor : .labelColor
+        for b in rows {
             b.color.setFill()
             NSBezierPath(ovalIn: NSRect(x: pad, y: y + 5, width: 8, height: 8)).fill()
-            text(b.title, body, ink, x: pad + 16, y: y)
-            text(duration(today[b]), digits, ink, x: W - pad - 44, y: y, align: .right)
-            if b != .away { text("\(today.share(b))%", digits, .secondaryLabelColor, x: W - pad, y: y, align: .right) }
+            text(b.title, body, .labelColor, x: pad + 16, y: y)
+            text(duration(today[b]), digits, .labelColor, x: W - pad - 44, y: y, align: .right)
+            text(today.shareText(b), digits, .secondaryLabelColor, x: W - pad, y: y, align: .right)
             y += 21
         }
-        y += 8
+        y += 6
         NSColor.separatorColor.setFill()
         NSRect(x: pad, y: y, width: W - pad * 2, height: 1).fill()
-        y += 14
+        y += 13
 
         // The pot: the last 7 days added up, solo work at the bottom and watching on top.
         let sum = potTotals
-        let pot = NSRect(x: pad - 4, y: y, width: 92, height: 92)
+        let pot = NSRect(x: pad - 4, y: y, width: 84, height: 84)
         let layers = sum.atMac > 0 ? [Bucket.solo, .alongside, .waiting, .watching].map { ($0.color, sum[$0] / sum.atMac) } : []
         drawPot(in: pot, flipped: true, ink: .secondaryLabelColor, contents: layers,
                 steam: !sample.running.isEmpty, steamInk: .tertiaryLabelColor, line: 1.5)
         let tx = pot.maxX + 12
-        text(potTitle, .systemFont(ofSize: 12, weight: .semibold), .labelColor, x: tx, y: y + 6)
-        figure(duration(sum[.watching]), 22, label: "watching", x: tx, y: y + 24)
-        text("\(sum.share(.watching))% of your time at the Mac", small, .secondaryLabelColor, x: tx, y: y + 56)
-        text("Agents ran \(duration(sum.agents))", small, .secondaryLabelColor, x: tx, y: y + 73)
+        text(potTitle, .systemFont(ofSize: 12, weight: .semibold), .labelColor, x: tx, y: y + 4)
+        figure(duration(sum[.watching]), 22, label: "watching", x: tx, y: y + 21)
+        text("\(sum.shareText(.watching)) of your time at the Mac", small, .secondaryLabelColor, x: tx, y: y + 52)
+        text("Agents ran \(duration(sum.agents))", small, .secondaryLabelColor, x: tx, y: y + 68)
     }
 
     // VoiceOver reads the whole summary as one piece of text.
     override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
     override func accessibilityLabel() -> String? {
-        let split = Bucket.allCases.map { "\($0.title) \(spokenDuration(today[$0]))" }.joined(separator: ", ")
+        let split = rows.map { "\($0.title) \(spokenDuration(today[$0]))" }.joined(separator: ", ")
         let sum = potTotals
         return "\(sample.status). Today: \(split). Agents ran \(spokenDuration(today.agents)). "
             + "\(potTitle): watching \(spokenDuration(sum[.watching])), \(sum.share(.watching)) percent of your time at the Mac. "
@@ -548,7 +562,7 @@ final class SummaryView: NSView {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    let summary = SummaryView(frame: NSRect(origin: .zero, size: SummaryView.size))
+    let summary = SummaryView(frame: NSRect(x: 0, y: 0, width: SummaryView.width, height: 270))
     let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     let awakeItem = NSMenuItem(title: "Keep Mac Awake While Agents Run", action: #selector(toggleAwake), keyEquivalent: "")
     // Before admin access is granted the menu shows the button; after, the toggle.
@@ -580,18 +594,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         let menu = NSMenu()
         menu.delegate = self
         let top = NSMenuItem()
+        summary.autoresizingMask = [.width]   // fill the menu edge to edge if anything ever widens it
         top.view = summary
         menu.addItem(top)
         menu.addItem(.separator())
+        // Settings live in a submenu, so their long names don't stretch the menu past the summary.
+        let settings = NSMenu()
         loginItem.target = self
-        menu.addItem(loginItem)
+        settings.addItem(loginItem)
         awakeItem.target = self
-        menu.addItem(awakeItem)
+        settings.addItem(awakeItem)
         for i in [grantItem, lidItem, removeItem] {
             i.target = self
             i.indentationLevel = 1
-            menu.addItem(i)
+            settings.addItem(i)
         }
+        let settingsItem = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        settingsItem.submenu = settings
+        menu.addItem(settingsItem)
         let quit = NSMenuItem(title: "Quit \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         menu.addItem(quit)
@@ -668,6 +688,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         summary.sample = sample
         summary.today = today
         summary.week = lastSevenDays()
+        summary.setFrameSize(NSSize(width: summary.frame.width, height: summary.fittingHeight))
         summary.needsDisplay = true
         guard let b = item.button else { return }
         let running = !sample.running.isEmpty
@@ -931,18 +952,20 @@ enum Render {
 
     /// The menu's summary with your real history, light and dark, for checking the layout.
     static func preview(to dir: String) {
-        let s = SummaryView.size, gap: CGFloat = 16
+        let gap: CGFloat = 16
         let out = URL(fileURLWithPath: dir).appendingPathComponent("preview.png")
         var views: [SummaryView] = []
         for name in [NSAppearance.Name.aqua, .darkAqua] {
-            let v = SummaryView(frame: NSRect(origin: .zero, size: s))
+            let v = SummaryView(frame: NSRect(x: 0, y: 0, width: SummaryView.width, height: 100))
             v.appearance = NSAppearance(named: name)
             v.drawsBackground = true
             v.sample = Sample.take(AgentLogs(), at: Date())
             v.today = Store.totals(Day.key(Date()))
             v.week = lastSevenDays()
+            v.setFrameSize(NSSize(width: SummaryView.width, height: v.fittingHeight))
             views.append(v)
         }
+        let s = views[0].frame.size
         let reps = views.map { v -> NSBitmapImageRep in
             let r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
             v.cacheDisplay(in: v.bounds, to: r)

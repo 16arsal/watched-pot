@@ -55,9 +55,9 @@ Watched Pot finds the running `claude` and `codex` processes and the app each on
 - **Click it** to see:
   - what's happening right now, for example "Claude Code is running · you're watching"
   - today's watching time, how long agents ran, and how long you were at your Mac
-  - today's time in each bucket, with its share of your time at the Mac
+  - today's time at the Mac in each bucket, with its share. Waiting on you only shows on days it happened, and Away isn't listed (it's still kept in the history).
   - **the pot:** the last 7 days added up. It's filled from the bottom with working solo, then working alongside, then waiting on you, then watching on top. Until you've used the app for a week, it says "Since Wed" (or whichever day you installed it) instead of "Last 7 days", so days before you installed it never count as zero.
-  - Open at Login, Keep Mac Awake While Agents Run (and, with admin access, With Lid Closed), and Quit.
+  - **Settings**, a submenu with Open at Login, Keep Mac Awake While Agents Run and, with admin access, the lid-closed option. Then Quit.
 
 A day runs from 5 AM to 5 AM, as in Midnight Oil, so a late night counts toward the day it started.
 
@@ -65,11 +65,11 @@ A day runs from 5 AM to 5 AM, as in Midnight Oil, so a late night counts toward 
 
 While an agent is running, Watched Pot asks macOS not to go to sleep from idleness, the same request `caffeinate -i` makes, so a long turn doesn't stall because you stepped away. Your screen can still turn off and lock. When the turn ends, or the agent stops to wait on you, the request ends and your usual sleep settings take over. Closing a MacBook's lid still puts it to sleep.
 
-It's on by default. Untick **Keep Mac Awake While Agents Run** in the menu to turn it off. To see it working, look at the Preventing Sleep column in Activity Monitor's Energy tab, or run `pmset -g assertions`.
+It's on by default. Untick **Settings → Keep Mac Awake While Agents Run** to turn it off. To see it working, look at the Preventing Sleep column in Activity Monitor's Energy tab, or run `pmset -g assertions`.
 
 #### Even with the lid closed (optional, beta)
 
-No app can stop a closed lid from sleeping a MacBook, but an administrator can, with `pmset -a disablesleep 1`. Click **Allow Awake With Lid Closed (Admin, Beta)…** and macOS asks for your password once. Watched Pot installs `/etc/sudoers.d/watched-pot`, a rule that lets your account run exactly `pmset -a disablesleep 1` and `pmset -a disablesleep 0` and nothing else. The button then becomes a toggle, **Keep Awake With Lid Closed Until Agents Finish**, which starts on.
+No app can stop a closed lid from sleeping a MacBook, but an administrator can, with `pmset -a disablesleep 1`. Choose **Settings → Allow Awake With Lid Closed (Admin, Beta)…** and macOS asks for your password once. Watched Pot installs `/etc/sudoers.d/watched-pot`, a rule that lets your account run exactly `pmset -a disablesleep 1` and `pmset -a disablesleep 0` and nothing else. The button then becomes a toggle, **Keep Awake With Lid Closed Until Agents Finish**, which starts on.
 
 While it's on, Watched Pot turns lid sleep off while an agent runs and back on when the turn ends or the agent waits on you. If the lid is closed by then, it puts the Mac to sleep straight away. While it holds lid sleep off it doesn't need the idle-sleep request above, so it drops it. Below 20% battery it falls back to that request, and a closed lid sleeps the Mac as usual.
 
@@ -77,10 +77,10 @@ It's built so sleep can't stay off by accident:
 
 - **Quitting** turns lid sleep back on, including when the app is stopped with `kill` or Ctrl-C.
 - **Force quit or a crash:** while lid sleep is off, a tiny watchdog process runs alongside the app. Within 5 seconds of the app disappearing, it turns lid sleep back on.
-- **Lost access:** Watched Pot only turns lid sleep off after checking it can still turn it back on without a password. If the rule is removed while lid sleep is off, it tells you and offers **Turn Sleep Back On (Admin)…** in the menu.
+- **Lost access:** Watched Pot only turns lid sleep off after checking it can still turn it back on without a password. If the rule is removed while lid sleep is off, it tells you and offers **Turn Sleep Back On (Admin)…** in Settings.
 - **Restart or log out** while an agent runs: lid sleep is turned back on the next time Watched Pot opens, so turn on Open at Login if you use this.
 
-It's in beta: two steps haven't been tested on a Mac yet, putting the Mac to sleep when a turn ends with the lid already closed, and the low-battery fallback. A closed laptop running an agent in a bag can get hot. To turn the feature off for good, choose **Remove Lid-Closed Access…** in the menu: one password prompt turns lid sleep back on and deletes the rule. To do it by hand, run `sudo pmset -a disablesleep 0` and `sudo rm /etc/sudoers.d/watched-pot`. To check the setting, run `pmset -g | grep SleepDisabled`.
+It's in beta: two steps haven't been tested on a Mac yet, putting the Mac to sleep when a turn ends with the lid already closed, and the low-battery fallback. A closed laptop running an agent in a bag can get hot. To turn the feature off for good, choose **Settings → Remove Lid-Closed Access…**: one password prompt turns lid sleep back on and deletes the rule. To do it by hand, run `sudo pmset -a disablesleep 0` and `sudo rm /etc/sudoers.d/watched-pot`. To check the setting, run `pmset -g | grep SleepDisabled`.
 
 ## Privacy
 
@@ -100,7 +100,7 @@ It's in beta: two steps haven't been tested on a Mac yet, putting the Mac to sle
 
 You only do this once. On macOS 14 or earlier you can instead right-click the app, choose **Open**, then **Open** again.
 
-The pot appears in your menu bar. Click it and turn on **Open at Login** to keep it running. History builds up from the first launch, and restarting the app or the Mac doesn't reset it.
+The pot appears in your menu bar. Click it and turn on **Settings → Open at Login** to keep it running. History builds up from the first launch, and restarting the app or the Mac doesn't reset it.
 
 ### Build it yourself
 
