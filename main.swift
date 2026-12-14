@@ -552,7 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     let loginItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
     let awakeItem = NSMenuItem(title: "Keep Mac Awake While Agents Run", action: #selector(toggleAwake), keyEquivalent: "")
     // Before admin access is granted the menu shows the button; after, the toggle.
-    let grantItem = NSMenuItem(title: "Allow Awake With Lid Closed (Admin)…", action: #selector(grantLid), keyEquivalent: "")
+    let grantItem = NSMenuItem(title: "Allow Awake With Lid Closed (Admin, Beta)…", action: #selector(grantLid), keyEquivalent: "")
     let lidItem = NSMenuItem(title: "Keep Awake With Lid Closed Until Agents Finish", action: #selector(toggleLid), keyEquivalent: "")
     let removeItem = NSMenuItem(title: "Remove Lid-Closed Access…", action: #selector(removeLid), keyEquivalent: "")
     var warnedStuck = false   // told you once that sleep couldn't be turned back on
